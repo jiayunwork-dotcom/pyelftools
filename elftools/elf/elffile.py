@@ -326,7 +326,7 @@ class ELFFile:
         section_names = ['.debug_info', '.debug_aranges', '.debug_abbrev',
                          '.debug_str', '.debug_line', '.debug_frame',
                          '.debug_loc', '.debug_ranges', '.debug_pubtypes',
-                         '.debug_pubnames', '.debug_addr',
+                         '.debug_pubnames', '.debug_names', '.debug_addr',
                          '.debug_str_offsets', '.debug_line_str',
                          '.debug_loclists', '.debug_rnglists',
                          '.debug_sup', '.gnu_debugaltlink', '.debug_types',
@@ -342,10 +342,10 @@ class ELFFile:
         (debug_info_sec_name, debug_aranges_sec_name, debug_abbrev_sec_name,
          debug_str_sec_name, debug_line_sec_name, debug_frame_sec_name,
          debug_loc_sec_name, debug_ranges_sec_name, debug_pubtypes_name,
-         debug_pubnames_name, debug_addr_name, debug_str_offsets_name,
-         debug_line_str_name, debug_loclists_sec_name, debug_rnglists_sec_name,
-         debug_sup_name, gnu_debugaltlink_name, debug_types_sec_name,
-         eh_frame_sec_name) = section_names
+         debug_pubnames_name, debug_names_name, debug_addr_name,
+         debug_str_offsets_name, debug_line_str_name, debug_loclists_sec_name,
+         debug_rnglists_sec_name, debug_sup_name, gnu_debugaltlink_name,
+         debug_types_sec_name, eh_frame_sec_name) = section_names
 
         debug_sections: dict[str, DebugSectionDescriptor | None] = {}
         for secname in section_names:
@@ -380,6 +380,7 @@ class ELFFile:
                 debug_line_sec=debug_sections[debug_line_sec_name],
                 debug_pubtypes_sec=debug_sections[debug_pubtypes_name],
                 debug_pubnames_sec=debug_sections[debug_pubnames_name],
+                debug_names_sec=debug_sections[debug_names_name],
                 debug_addr_sec=debug_sections[debug_addr_name],
                 debug_str_offsets_sec=debug_sections[debug_str_offsets_name],
                 debug_line_str_sec=debug_sections[debug_line_str_name],

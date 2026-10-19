@@ -22,7 +22,7 @@ from .compileunit import CompileUnit
 from .dwarf_util import _get_base_offset
 from .lineprogram import LineProgram
 from .locationlists import LocationLists, LocationListsPair
-from .namelut import NameLUT
+from .namelut import DebugNames, NameLUT
 from .ranges import RangeLists, RangeListsPair
 from .structs import DWARFStructs
 from .typeunit import TypeUnit
@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from ..construct.lib.container import ListContainer
     from .callframe import ZERO, CFIEntry
     from .die import DIE
-    from .namelut import NameLUTEntry
+    from .namelut import DebugNamesEntry, NameLUTEntry
 
 
 # Describes a debug section
@@ -100,6 +100,7 @@ class DWARFInfo:
         debug_sup_sec: DebugSectionDescriptor | None,
         gnu_debugaltlink_sec: DebugSectionDescriptor | None,
         debug_types_sec: DebugSectionDescriptor | None,
+        debug_names_sec: DebugSectionDescriptor | None = None,
     ) -> None:
         """ config:
                 A DwarfConfig object
@@ -129,6 +130,7 @@ class DWARFInfo:
         self.debug_sup_sec = debug_sup_sec
         self.gnu_debugaltlink_sec = gnu_debugaltlink_sec
         self.debug_types_sec = debug_types_sec
+        self.debug_names_sec = debug_names_sec
 
         # Sets the supplementary_dwarfinfo to None. Client code can set this
         # to something else, typically a DWARFInfo file read from an ELFFile
@@ -167,12 +169,16 @@ class DWARFInfo:
         """
         return bool(self.debug_types_sec)
 
-    def get_DIE_from_lut_entry(self, lut_entry: NameLUTEntry) -> DIE:
-        """ Get the DIE from the pubnames or putbtypes lookup table entry.
+    def get_DIE_from_lut_entry(
+            self,
+            lut_entry: NameLUTEntry | DebugNamesEntry) -> DIE:
+        """ Get the DIE from the pubnames, pubtypes or debug_names lookup
+            table entry.
 
             lut_entry:
                 A NameLUTEntry object from a NameLUT instance (see
-                .get_pubmames and .get_pubtypes methods).
+                .get_pubnames/.get_pubtypes methods) or a DebugNamesEntry
+                object from a DebugNames instance (see .get_debug_names).
         """
         cu = self.get_CU_at(lut_entry.cu_ofs)
         return self.get_DIE_from_refaddr(lut_entry.die_ofs, cu)
@@ -418,6 +424,26 @@ class DWARFInfo:
             return NameLUT(self.debug_pubnames_sec.stream,
                     self.debug_pubnames_sec.size,
                     self.structs)
+        else:
+            return None
+
+    def get_debug_names(self) -> DebugNames | None:
+        """
+        Returns a DebugNames object that contains information read from the
+        .debug_names (DWARF v5 name index) section in the ELF file.
+
+        DebugNames behaves like a dictionary mapping each symbol name to the
+        list of its DebugNamesEntry entries (one per compilation unit). See
+        the DebugNames doc string for more details.
+
+        The section is parsed lazily; accessing the returned object raises
+        DWARFError if the section data is corrupt.
+        """
+
+        if self.debug_names_sec:
+            return DebugNames(self.debug_names_sec.stream,
+                    self.debug_names_sec.size,
+                    self)
         else:
             return None
 

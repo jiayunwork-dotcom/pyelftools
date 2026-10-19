@@ -949,6 +949,8 @@ class ReadElf:
             self._dump_debug_aranges()
         elif dump_what in { 'pubtypes', 'pubnames' }:
             self._dump_debug_namelut(dump_what)
+        elif dump_what == 'names':
+            self._dump_debug_names()
         elif dump_what == 'loc':
             self._dump_debug_locations()
         elif dump_what == 'Ranges':
@@ -1453,6 +1455,28 @@ class ReadElf:
                 self._emitline(f'    {item[1].die_ofs - cu_ofs:x}          {item[0]}')
         self._emitline()
 
+    def _dump_debug_names(self) -> None:
+        """
+        Dump the debug names (DWARF v5 name index) section.
+        """
+        debug_names = self._dwarfinfo.get_debug_names()
+
+        # readelf prints nothing if the section is not present.
+        if not debug_names:
+            return
+
+        section = self._dwarfinfo.debug_names_sec
+
+        self._emitline(f'Contents of the {section.name} section:')
+        self._emitline()
+        self._emitline('    Offset  Name')
+        # One line per entry, in the order the entries appear in the
+        # section (repeated names are printed at each of their positions).
+        for name, entry in debug_names.iter_entries():
+            self._emitline(
+                f'    {entry.die_ofs - entry.cu_ofs:x}          {name}')
+        self._emitline()
+
     def _dump_debug_aranges(self) -> None:
         """ Dump the aranges table
         """
@@ -1950,7 +1974,7 @@ def main(stream: IO[str] | None = None) -> None:
             action='store', dest='debug_dump_what', metavar='<what>',
             help=(
                 'Display the contents of DWARF debug sections. <what> can ' +
-                'one of {info,decodedline,frames,frames-interp,aranges,pubtypes,pubnames,loc,Ranges}'))
+                'one of {info,decodedline,frames,frames-interp,aranges,pubtypes,pubnames,names,loc,Ranges}'))
     argparser.add_argument('--traceback',
                            action='store_true', dest='show_traceback',
                            help='Dump the Python traceback on ELFError'
