@@ -20,6 +20,7 @@ from .hash import ELFHashTable, GNUHashTable
 from .relocation import RelocationTable, RelrRelocationTable
 from .sections import Section, Symbol
 from .segments import Segment
+from .vaddr import VirtualAddressIO, VirtualAddressView
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -56,7 +57,11 @@ class _DynamicStringTable:
     def get_string(self, offset: int) -> str:
         """ Get the string stored at the given offset in this string table.
         """
-        s = parse_cstring_from_stream(self._stream, self._table_offset + offset)
+        position = self._table_offset + offset
+        if isinstance(self._stream, VirtualAddressIO):
+            s = self._stream.view.read_cstring(position)
+        else:
+            s = parse_cstring_from_stream(self._stream, position)
         return s.decode('utf-8', errors='replace') if s else ''
 
 
@@ -111,6 +116,7 @@ class Dynamic:
         stringtable: _StringTable | Section | None,
         position: int,
         empty: bool,
+        virtual_position: int | None = None,
     ) -> None:
         """
         stream:
@@ -135,6 +141,9 @@ class Dynamic:
         self._stream = stream
         self._num_tags = -1 if not empty else 0
         self._offset = position
+        # When set, the optional VirtualAddressView stream uses this virtual
+        # base instead of the file-offset base in self._offset.
+        self._virtual_position = virtual_position
         self._tagsize = self.elfstructs.Elf_Dyn.sizeof()
         self._empty = empty
 
@@ -158,12 +167,28 @@ class Dynamic:
 
         return ptr, offset
 
+    def _virtual_view(self) -> VirtualAddressView | None:
+        view = getattr(self.elffile, 'virtual_address_view', None)
+        return view if isinstance(view, VirtualAddressView) else None
+
     def _get_stringtable(self) -> _StringTable:
         """ Return a string table for looking up dynamic tag related strings.
 
             This won't be a "full" string table object, but will at least
             support the get_string() function.
         """
+        view = self._virtual_view()
+
+        # A DynamicSegment may have found a linked section string table.  In
+        # virtual-address mode DT_STRTAB is the authoritative loaded address
+        # and can be followed across scattered PT_LOAD mappings.
+        if view is not None and self._virtual_position is not None:
+            table_ptr, _ = self.get_table_offset('DT_STRTAB')
+            if table_ptr is not None:
+                self._stringtable = _DynamicStringTable(view.stream, table_ptr)
+                assert isinstance(self._stringtable, _StringTable)
+                return self._stringtable
+
         if self._stringtable:
             assert isinstance(self._stringtable, _StringTable)
             return self._stringtable
@@ -171,9 +196,11 @@ class Dynamic:
         # If the ELF has stripped its section table (which is unusual, but
         # perfectly valid), we need to use the dynamic tags to locate the
         # dynamic string table.
-        _, table_offset = self.get_table_offset('DT_STRTAB')
+        table_ptr, table_offset = self.get_table_offset('DT_STRTAB')
         if table_offset is not None:
-            self._stringtable = _DynamicStringTable(self._stream, table_offset)
+            stream = view.stream if view is not None else self._stream
+            table_position = table_ptr if view is not None else table_offset
+            self._stringtable = _DynamicStringTable(stream, table_position)
             assert isinstance(self._stringtable, _StringTable)
             return self._stringtable
 
@@ -206,10 +233,17 @@ class Dynamic:
         """
         if self._num_tags != -1 and n >= self._num_tags:
             raise IndexError(n)
-        offset = self._offset + n * self._tagsize
+
+        view = self._virtual_view()
+        if view is not None and self._virtual_position is not None:
+            stream = view.stream
+            offset = self._virtual_position + n * self._tagsize
+        else:
+            stream = self._stream
+            offset = self._offset + n * self._tagsize
         return struct_parse(
             self.elfstructs.Elf_Dyn,
-            self._stream,
+            stream,
             stream_pos=offset)
 
     def get_tag(self, n: int) -> DynamicTag:
@@ -303,7 +337,8 @@ class DynamicSegment(Segment, Dynamic):
         )
         Segment.__init__(self, header, stream)
         Dynamic.__init__(self, stream, elffile, stringtable, self['p_offset'],
-             self['p_filesz'] == 0)
+             self['p_filesz'] == 0,
+             virtual_position=self['p_vaddr'])
         self._symbol_size = self.elfstructs.Elf_Sym.sizeof()
 
     def num_symbols(self) -> int:
@@ -315,22 +350,29 @@ class DynamicSegment(Segment, Dynamic):
     def _num_symbols(self) -> int:
         # Check if a DT_GNU_HASH tag exists and recover the number of symbols
         # from the corresponding hash table
-        _, gnu_hash_offset = self.get_table_offset('DT_GNU_HASH')
-        if gnu_hash_offset is not None:
-            gnu_hash_section = GNUHashTable(self.elffile, gnu_hash_offset, self)
+        gnu_hash_ptr, gnu_hash_offset = self.get_table_offset('DT_GNU_HASH')
+        if gnu_hash_ptr is not None and gnu_hash_offset is not None:
+            gnu_hash_section = GNUHashTable(
+                self.elffile, gnu_hash_offset, self,
+                start_vaddr=gnu_hash_ptr)
             return gnu_hash_section.get_number_of_symbols()
 
         # If DT_GNU_HASH did not exist, maybe we can use DT_HASH
-        _, hash_offset = self.get_table_offset('DT_HASH')
-        if hash_offset is not None:
+        hash_ptr, hash_offset = self.get_table_offset('DT_HASH')
+        if hash_ptr is not None and hash_offset is not None:
             # Get the hash table from the DT_HASH offset
-            hash_section = ELFHashTable(self.elffile, hash_offset, None, self)
+            hash_section = ELFHashTable(
+                self.elffile, hash_offset, None, self,
+                start_vaddr=hash_ptr)
             return hash_section.get_number_of_symbols()
 
         # Find closest higher pointer than tab_ptr. We'll use that to mark
         # the end of the symbol table.
         tab_ptr, tab_offset = self.get_table_offset('DT_SYMTAB')
-        if tab_ptr is None or tab_offset is None:
+        if tab_ptr is None:
+            raise ELFError('Segment does not contain DT_SYMTAB.')
+        view = self._virtual_view()
+        if view is None and tab_offset is None:
             raise ELFError('Segment does not contain DT_SYMTAB.')
 
         nearest_ptr: int | None = None
@@ -369,13 +411,23 @@ class DynamicSegment(Segment, Dynamic):
         """ Get the symbol at index #index from the table (Symbol object)
         """
         tab_ptr, tab_offset = self.get_table_offset('DT_SYMTAB')
-        if tab_ptr is None or tab_offset is None:
+        if tab_ptr is None:
             raise ELFError('Segment does not contain DT_SYMTAB.')
+
+        view = self._virtual_view()
+        if view is not None:
+            stream = view.stream
+            position = tab_ptr + index * self._symbol_size
+        else:
+            if tab_offset is None:
+                raise ELFError('Segment does not contain DT_SYMTAB.')
+            stream = self._stream
+            position = tab_offset + index * self._symbol_size
 
         symbol = struct_parse(
             self.elfstructs.Elf_Sym,
-            self._stream,
-            stream_pos=tab_offset + index * self._symbol_size)
+            stream,
+            stream_pos=position)
 
         string_table = self._get_stringtable()
         symbol_name = string_table.get_string(symbol["st_name"])

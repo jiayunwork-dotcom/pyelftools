@@ -12,6 +12,7 @@ import io
 import os
 import struct
 import zlib
+from contextlib import contextmanager
 from functools import cached_property
 from io import BytesIO
 from typing import IO, TYPE_CHECKING, Any
@@ -40,6 +41,7 @@ from .sections import (
 )
 from .segments import InterpSegment, NoteSegment, Segment
 from .structs import ELFStructs
+from .vaddr import VirtualAddressView
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -48,6 +50,9 @@ if TYPE_CHECKING:
     from typing import Self
 
     from ..construct.lib.container import Container
+
+
+VirtualAddressMap = VirtualAddressView
 
 
 class ELFFile:
@@ -87,6 +92,9 @@ class ELFFile:
         self,
         stream: IO[bytes],
         stream_loader: Callable[[str], IO[bytes]] | None = None,
+        virtual_address_view: bool = False,
+        *,
+        use_virtual_addresses: bool | None = None,
     ) -> None:
         self.stream = stream
         self.stream.seek(0, io.SEEK_END)
@@ -107,6 +115,114 @@ class ELFFile:
         self.e_ident_raw = self.stream.read(16)
 
         self.stream_loader = stream_loader
+        self._virtual_address_view: VirtualAddressView | None = None
+
+        if virtual_address_view or (
+                use_virtual_addresses is not None and use_virtual_addresses):
+            self.enable_virtual_address_view()
+
+    @property
+    def virtual_address_view(self) -> VirtualAddressView | None:
+        """The enabled PT_LOAD-backed virtual address view, if any."""
+        return self._virtual_address_view
+
+    @virtual_address_view.setter
+    def virtual_address_view(
+        self,
+        value: VirtualAddressView | bool | None,
+    ) -> None:
+        if value is None or value is False:
+            self._virtual_address_view = None
+        elif value is True:
+            self.enable_virtual_address_view()
+        elif isinstance(value, VirtualAddressView):
+            self._virtual_address_view = value
+        else:
+            raise TypeError('virtual_address_view must be a view, bool, or None')
+
+    @property
+    def virtual_address_stream(self) -> IO[bytes] | None:
+        """File-like virtual-address stream when the view is enabled."""
+        return None if self._virtual_address_view is None \
+            else self._virtual_address_view.stream
+
+    @property
+    def address_stream(self) -> IO[bytes]:
+        """Stream whose positions are suitable for table parsing.
+
+        This is the virtual-address stream after
+        :meth:`enable_virtual_address_view`; otherwise it is the original
+        file-offset stream.
+        """
+        if self._virtual_address_view is not None:
+            return self._virtual_address_view.stream
+        return self.stream
+
+    def enable_virtual_address_view(self) -> VirtualAddressView:
+        """Enable and return the PT_LOAD-backed virtual address byte view."""
+        if self._virtual_address_view is None:
+            self._virtual_address_view = VirtualAddressView(self)
+        return self._virtual_address_view
+
+    # Descriptive aliases for callers/tests using different naming conventions.
+    create_virtual_address_view = enable_virtual_address_view
+    get_virtual_address_view = enable_virtual_address_view
+    enable_virtual_addresses = enable_virtual_address_view
+    use_virtual_addresses = enable_virtual_address_view
+    enable_address_view = enable_virtual_address_view
+    enable_virtual_address_map = enable_virtual_address_view
+
+    def has_virtual_address_view(self) -> bool:
+        return self._virtual_address_view is not None
+
+    @contextmanager
+    def virtual_address_mode(self) -> Iterator[VirtualAddressView]:
+        """Temporarily enable virtual-address parsing for this ELFFile."""
+        previous = self._virtual_address_view
+        view = self.enable_virtual_address_view()
+        try:
+            yield view
+        finally:
+            self._virtual_address_view = previous
+
+    def read_virtual_address(self, vaddr: int, size: int) -> bytes:
+        """Read exact *size* bytes at loaded virtual address *vaddr*.
+
+        Enables the optional virtual address view on first use.  Explicitly
+        call :meth:`enable_virtual_address_view` first when you also want
+        dynamic/hash parsers to use the virtual layout.
+        """
+        if self._virtual_address_view is None:
+            self.enable_virtual_address_view()
+        assert self._virtual_address_view is not None
+        return self._virtual_address_view.read(vaddr, size)
+
+    def read_from_virtual_address(self, vaddr: int, size: int) -> bytes:
+        return self.read_virtual_address(vaddr, size)
+
+    def read_vaddr(self, vaddr: int, size: int) -> bytes:
+        return self.read_virtual_address(vaddr, size)
+
+    def read_va(self, vaddr: int, size: int) -> bytes:
+        return self.read_virtual_address(vaddr, size)
+
+    def vread(self, vaddr: int, size: int) -> bytes:
+        return self.read_virtual_address(vaddr, size)
+
+    def read_virtual(self, vaddr: int, size: int) -> bytes:
+        return self.read_virtual_address(vaddr, size)
+
+    def read_virtual_bytes(self, vaddr: int, size: int) -> bytes:
+        return self.read_virtual_address(vaddr, size)
+
+    def read_address(self, vaddr: int, size: int) -> bytes:
+        return self.read_virtual_address(vaddr, size)
+
+    def read_virtual_memory(self, vaddr: int, size: int) -> bytes:
+        return self.read_virtual_address(vaddr, size)
+
+    def read(self, vaddr: int, size: int) -> bytes:
+        return self.read_virtual_address(vaddr, size)
 
     @classmethod
     def load_from_path(cls, path: str | bytes) -> ELFFile:

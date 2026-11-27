@@ -11,9 +11,11 @@ from __future__ import annotations
 import struct
 from typing import TYPE_CHECKING, Protocol
 
+from ..common.exceptions import ELFError
 from ..common.utils import preserve_stream_pos, struct_parse
 from ..construct.lib.container import Container
 from .sections import Section
+from .vaddr import VirtualAddressView
 
 if TYPE_CHECKING:
     from .elffile import ELFFile
@@ -47,6 +49,8 @@ class ELFHashTable:
         start_offset: int,
         size: int | None,
         symboltable: _SymbolTable,
+        *,
+        start_vaddr: int | None = None,
     ) -> None:
         """
         Args:
@@ -54,15 +58,33 @@ class ELFHashTable:
             start_offset: The offset of the start of the symbol table in the ELF file.
             size: Size of the table in bytes (can be None if unknown).
             symboltable: A symbol table with a get_symbol() method to do symbol lookup.
+            start_vaddr: Explicit virtual address when the virtual-address view
+                is enabled.  By default start_offset is translated from a
+                PT_LOAD file offset, with virtual addresses accepted as a
+                fallback.
         """
         self.elffile = elffile
         self._symboltable = symboltable
+        view = getattr(elffile, 'virtual_address_view', None)
+        self._view = view if isinstance(view, VirtualAddressView) else None
+
+        if self._view is None:
+            self._stream = getattr(elffile, 'stream', None)
+            self._start = start_offset
+        else:
+            self._stream = self._view.stream
+            self._start = (
+                start_vaddr
+                if start_vaddr is not None
+                else self._view.vaddr_for_file_offset(start_offset)
+            )
+
         if size == 0:  # size may also be None if its unknown
             self.params = Container(nbuckets=0, nchains=0, buckets=[], chains=[])
         else:
             self.params = struct_parse(self.elffile.structs.Elf_Hash,
-                                       self.elffile.stream,
-                                       start_offset)
+                                       self._stream,
+                                       self._start)
 
     def get_number_of_symbols(self) -> int:
         """ Get the number of symbols from the hash table parameters.
@@ -113,7 +135,9 @@ class ELFHashSection(Section, ELFHashTable):
         symboltable: _SymbolTable,
     ) -> None:
         Section.__init__(self, header, name, elffile)
-        ELFHashTable.__init__(self, elffile, self['sh_offset'], self['sh_size'], symboltable)
+        ELFHashTable.__init__(
+            self, elffile, self['sh_offset'], self['sh_size'], symboltable,
+            start_vaddr=self['sh_addr'] or None)
 
 
 class GNUHashTable:
@@ -134,16 +158,32 @@ class GNUHashTable:
         elffile: ELFFile,
         start_offset: int,
         symboltable: _SymbolTable,
+        *,
+        start_vaddr: int | None = None,
     ) -> None:
         self.elffile = elffile
         self._symboltable = symboltable
+        view = getattr(elffile, 'virtual_address_view', None)
+        self._view = view if isinstance(view, VirtualAddressView) else None
+
+        if self._view is None:
+            self._stream = elffile.stream
+            start = start_offset
+        else:
+            self._stream = self._view.stream
+            start = (
+                start_vaddr
+                if start_vaddr is not None
+                else self._view.vaddr_for_file_offset(start_offset)
+            )
+
         self.params: Container = struct_parse(self.elffile.structs.Gnu_Hash,
-                                   self.elffile.stream,
-                                   start_offset)
+                                   self._stream,
+                                   start)
         # Element sizes in the hash table
         self._wordsize: int = self.elffile.structs.Elf_word('').sizeof()
         self._xwordsize: int = self.elffile.structs.Elf_xword('').sizeof()
-        self._chain_pos: int = start_offset + 4 * self._wordsize + \
+        self._chain_pos: int = start + 4 * self._wordsize + \
             self.params['bloom_size'] * self._xwordsize + \
             self.params['nbuckets'] * self._wordsize
 
@@ -159,12 +199,16 @@ class GNUHashTable:
         # Position the stream at the start of the corresponding chain
         max_chain_pos = self._chain_pos + \
             (max_idx - self.params['symoffset']) * self._wordsize
-        self.elffile.stream.seek(max_chain_pos)
+        self._stream.seek(max_chain_pos)
         hash_format = '<I' if self.elffile.little_endian else '>I'
 
         # Walk the chain to its end (lowest bit is set)
         while True:
-            cur_hash = struct.unpack(hash_format, self.elffile.stream.read(self._wordsize))[0]
+            hash_bytes = self._stream.read(self._wordsize)
+            if len(hash_bytes) != self._wordsize:
+                raise ELFError(
+                    'Truncated GNU hash chain while counting symbols')
+            cur_hash = struct.unpack(hash_format, hash_bytes)[0]
             if cur_hash & 1:
                 return max_idx + 1
 
@@ -191,12 +235,16 @@ class GNUHashTable:
         if symidx < self.params['symoffset']:
             return None
 
-        self.elffile.stream.seek(self._chain_pos + (symidx - self.params['symoffset']) * self._wordsize)
+        self._stream.seek(self._chain_pos + (symidx - self.params['symoffset']) * self._wordsize)
         hash_format = '<I' if self.elffile.little_endian else '>I'
         while True:
-            cur_hash = struct.unpack(hash_format, self.elffile.stream.read(self._wordsize))[0]
+            hash_bytes = self._stream.read(self._wordsize)
+            if len(hash_bytes) != self._wordsize:
+                raise ELFError(
+                    'Truncated GNU hash chain while looking up symbol')
+            cur_hash = struct.unpack(hash_format, hash_bytes)[0]
             if cur_hash | 1 == namehash | 1:
-                with preserve_stream_pos(self.elffile.stream):
+                with preserve_stream_pos(self._stream):
                     symbol = self._symboltable.get_symbol(symidx)
                 if symbol and name == symbol.name:
                     return symbol
@@ -231,4 +279,6 @@ class GNUHashSection(Section, GNUHashTable):
         symboltable: _SymbolTable,
     ) -> None:
         Section.__init__(self, header, name, elffile)
-        GNUHashTable.__init__(self, elffile, self['sh_offset'], symboltable)
+        GNUHashTable.__init__(
+            self, elffile, self['sh_offset'], symboltable,
+            start_vaddr=self['sh_addr'] or None)
