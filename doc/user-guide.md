@@ -135,6 +135,37 @@ count and enumerate them. There are also some special segment classes
 that have more information about well-known segments. Take a look at
 `elftools/elf/segments.py` for more details.
 
+### ELF notes
+
+ELF notes live either in `SHT_NOTE` sections or in `PT_NOTE` program
+segments. The two declarations often describe the same bytes, and a core
+dump usually has no sections at all, so its notes are reachable only
+through the segment.
+
+`NoteSection.iter_notes()` and `NoteSegment.iter_notes()` list the
+records a single declaration holds. To see every record in the file,
+use `ELFFile.iter_notes()` (in `elftools/elf/elffile.py`):
+
+``` python
+for note in elf.iter_notes():
+    print(note['n_name'], note['n_type'])
+    print(note['n_section_indices'], note['n_segment_indices'])
+```
+
+Notes are yielded in file-offset order regardless of whether they came
+from a section, a segment, or both. A record declared by several sources
+is yielded once; `n_section_indices` and `n_segment_indices` list every
+section and segment index it was read from (counted from zero). Records
+with the same contents at different file offsets remain distinct. Each
+note keeps the usual `n_name`, `n_type`, `n_descdata` (raw descriptor
+bytes) and `n_desc` (decoded value) fields, identical to what the
+section and segment entry points return for the same record.
+
+Iterating restores the stream position after every step, so several
+iterators over one open stream can be advanced in any order. If two
+complete records overlap with different bounds, `ELFError` is raised
+naming both ranges.
+
 ### Structs and headers
 
 Most objects in ELF and DWARF have \"headers\", and such objects usually

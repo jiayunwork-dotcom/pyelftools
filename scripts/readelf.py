@@ -90,7 +90,6 @@ from elftools.elf.gnuversions import (
 from elftools.elf.relocation import RelocationSection
 from elftools.elf.sections import (
     ARMAttribute,
-    NoteSection,
     SymbolTableIndexSection,
     SymbolTableSection,
 )
@@ -616,16 +615,42 @@ class ReadElf:
 
     def display_notes(self) -> None:
         """ Display the notes contained in the file
+
+            Notes are listed by file offset. Both SHT_NOTE sections and
+            PT_NOTE segments are sources. A note declared by a section is
+            shown as before, one section heading per note. A note declared
+            only by a program segment (as in a core dump, which usually has
+            no sections at all) is shown under that segment, the way GNU
+            readelf does. A note declared by both is shown once, under its
+            section.
         """
-        for section in self.elffile.iter_sections():
-            if isinstance(section, NoteSection):
-                for note in section.iter_notes():
-                      self._emitline(f"\nDisplaying notes found in: {section.name}")
-                      self._emitline('  Owner                Data size        Description')
-                      self._emitline('  {} {}\t{}'.format(
-                          note['n_name'].ljust(20),
-                          self._format_hex(note['n_descsz'], fieldsize=8),
-                          describe_note(note, self.elffile.header.e_machine)))
+        current_segment = None
+        for note in self.elffile.iter_notes():
+            section_indices = note['n_section_indices']
+            segment_indices = note['n_segment_indices']
+
+            if section_indices:
+                current_segment = None
+                name = self.elffile.get_section(section_indices[0]).name
+                self._emitline(f"\nDisplaying notes found in: {name}")
+                self._emitline('  Owner                Data size        Description')
+            elif segment_indices:
+                if segment_indices[0] != current_segment:
+                    current_segment = segment_indices[0]
+                    segment = self.elffile.get_segment(current_segment)
+                    self._emitline(
+                        '\nDisplaying notes found at file offset '
+                        f"{self._format_hex(segment['p_offset'], fieldsize=8)} "
+                        'with length '
+                        f"{self._format_hex(segment['p_filesz'], fieldsize=8)}:")
+                    self._emitline('  Owner                Data size        Description')
+            else:
+                continue
+
+            self._emitline('  {} {}\t{}'.format(
+                (note['n_name'] or '').ljust(20),
+                self._format_hex(note['n_descsz'], fieldsize=8),
+                describe_note(note, self.elffile.header.e_machine)))
 
     def display_relocations(self) -> None:
         """ Display the relocations contained in the file

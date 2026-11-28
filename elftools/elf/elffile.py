@@ -26,6 +26,7 @@ from .constants import SHN_INDICES
 from .dynamic import DynamicSection, DynamicSegment
 from .gnuversions import GNUVerDefSection, GNUVerNeedSection, GNUVerSymSection
 from .hash import ELFHashSection, GNUHashSection
+from .notes import iter_all_notes
 from .relocation import RelocationHandler, RelocationSection, RelrRelocationSection
 from .sections import (
     ARMAttributesSection,
@@ -376,6 +377,25 @@ class ELFFile:
             segment = self.get_segment(i)
             if type is None or segment['p_type'] == type:
                 yield segment
+
+    def iter_notes(self) -> Iterator[Container]:
+        """ Yield every complete note in the file, ordered by file offset.
+
+            Both SHT_NOTE sections and PT_NOTE segments declare notes, and
+            either may be absent (core dumps usually have no sections at
+            all). A record reachable from several declarations is yielded
+            once; its "n_section_indices" and "n_segment_indices" tuples list
+            every section and segment index it was read from, counted from
+            zero. The same content stored at two different file offsets is
+            two records.
+
+            Note headers are scanned when the first record is requested;
+            each descriptor body is read and decoded only when its record is
+            yielded. The stream position is left unchanged after every step.
+            Raises ELFError if two complete records overlap with different
+            bounds; neither is yielded then.
+        """
+        return iter_all_notes(self)
 
     def address_offsets(self, start: int, size: int = 1) -> Iterator[int]:
         """ Yield a file offset for each ELF segment containing a memory region.

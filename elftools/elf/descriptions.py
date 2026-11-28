@@ -251,14 +251,25 @@ def describe_note(x: Container, machine: str | int) -> str:
         desc = f'\n    Version: {n_desc}'
     elif x['n_type'] == 'NT_GNU_PROPERTY_TYPE_0':
         desc = '\n      Properties: ' + describe_note_gnu_properties(x['n_desc'], machine)
+    elif isinstance(n_desc, (bytes, bytearray)):
+        if x.get('n_name') == 'CORE' and isinstance(x['n_type'], str):
+            # Known core-dump notes describe register or process images,
+            # which readelf lists by type name without dumping the payload.
+            desc = ''
+        else:
+            desc = f'\n      description data: {bytes(n_desc).hex()}'
     else:
-        desc = f'\n      description data: {bytes(n_desc).hex()}'
+        # Structured descriptors of owner-specific notes (e.g. the CORE
+        # NT_PRPSINFO in a core dump) have no raw-bytes rendering.
+        desc = ''
 
     note_type = (x['n_type'] if isinstance(x['n_type'], str)
                 else 'Unknown note type:')
     note_type_desc = ('0x{:08x}'.format(x['n_type'])
                     if isinstance(x['n_type'], int) else
-                    _DESCR_NOTE_N_TYPE.get(x['n_type'], _unknown))
+                    _DESCR_NOTE_N_TYPE.get(
+                        x['n_type'],
+                        _DESCR_CORE_NOTE_N_TYPE.get(x['n_type'], _unknown)))
     return f'{note_type} ({note_type_desc}){desc}'
 
 
@@ -666,6 +677,17 @@ _DESCR_NOTE_N_TYPE = {
     "NT_GNU_BUILD_ID": 'unique build ID bitstring',
     "NT_GNU_GOLD_VERSION": 'gold version',
     "NT_GNU_PROPERTY_TYPE_0": 'program properties'
+}
+
+# CORE note types in a core dump (owner "CORE", e_type == ET_CORE)
+_DESCR_CORE_NOTE_N_TYPE = {
+    "NT_PRSTATUS": 'prstatus structure',
+    "NT_FPREGSET": 'floating point registers',
+    "NT_PRPSINFO": 'prpsinfo structure',
+    "NT_TASKSTRUCT": 'task structure',
+    "NT_AUXV": 'auxiliary vector',
+    "NT_SIGINFO": 'siginfo_t data',
+    "NT_FILE": 'mapped files',
 }
 
 
