@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from typing import Self
 
     from ..construct.lib.container import Container
+    from ..dwarf.trusted_session import TrustedDWARFSession
 
 
 VirtualAddressMap = VirtualAddressView
@@ -65,7 +66,17 @@ class ELFFile:
         creating a new ELFFile. Currently, the only such relative file path is
         obtained from the supplementary object files.
 
+        A caller that is analyzing untrusted input may instead supply an
+        object_id and use a TrustedDWARFSession (elftools/elf/
+        trusted_session.py) to load external debug objects by identity and
+        verify their digests, rather than resolving file names.
+
         Accessible attributes:
+
+            object_id:
+                Optional caller-assigned identifier of this object, or None
+                when the ELFFile was opened by name. It is propagated to the
+                DWARFInfo and DIEs read from this file for attribution.
 
             stream:
                 The stream holding the data of the file - must be a binary
@@ -95,8 +106,15 @@ class ELFFile:
         virtual_address_view: bool = False,
         *,
         use_virtual_addresses: bool | None = None,
+        object_id: str | None = None,
     ) -> None:
         self.stream = stream
+        # An opaque caller-chosen identifier for this object. It is what
+        # trusted DWARF sessions (see trusted_session.py) verify and report;
+        # files opened the traditional way leave it as None. DWARFInfo and
+        # DIE objects derived from this ELFFile expose it so that debug data
+        # can always be attributed to the object it was read from.
+        self.object_id = object_id
         self.stream.seek(0, io.SEEK_END)
         self.stream_len = self.stream.tell()
 
@@ -407,6 +425,7 @@ class ELFFile:
         self,
         relocate_dwarf_sections: bool = True,
         follow_links: bool = True,
+        trusted_session: TrustedDWARFSession | None = None,
     ) -> DWARFInfo:
         """ Return a DWARFInfo object representing the debugging information in
             this file.
@@ -418,7 +437,17 @@ class ELFFile:
 
             If follow_links is True, we will try to load the external and/or supplementary
             object file (if any), and use it to resolve references and imports.
+
+            If trusted_session is given, external objects are never opened by
+            name: every link is resolved through the session's verified
+            object graph (see elftools.elf.trusted_session). The session must
+            already know which object this ELFFile represents.
         """
+        if trusted_session is not None:
+            return trusted_session.dwarf_info_for(
+                self,
+                follow_links=follow_links,
+                relocate_dwarf_sections=relocate_dwarf_sections)
         # Expect that has_dwarf_info() was called, so at least .debug_info is
         # present.
         # Sections that aren't found will be passed as None to DWARFInfo.
@@ -471,6 +500,11 @@ class ELFFile:
                 compressed = section is not None
             if section is None:
                 debug_sections[secname] = None
+            elif secname in ('.debug_sup', '.gnu_debugaltlink') and not compressed:
+                # Link payloads are not DWARF: a trusted session must see
+                # their on-disk bytes unmodified. (Compressed variants fall
+                # through to the normal read/decompress path.)
+                debug_sections[secname] = self._read_link_section(section)
             else:
                 dwarf_section = self._read_dwarf_section(
                     section,
@@ -506,7 +540,8 @@ class ELFFile:
                 debug_rnglists_sec=debug_sections[debug_rnglists_sec_name],
                 debug_sup_sec=debug_sections[debug_sup_name],
                 gnu_debugaltlink_sec=debug_sections[gnu_debugaltlink_name],
-                debug_types_sec=debug_sections[debug_types_sec_name]
+                debug_types_sec=debug_sections[debug_types_sec_name],
+                object_id=self.object_id,
                 )
         if follow_links:
             dwarfinfo.supplementary_dwarfinfo = self.get_supplementary_dwarfinfo(dwarfinfo)
@@ -1056,7 +1091,27 @@ class ELFFile:
                 name=section.name,
                 global_offset=section['sh_offset'],
                 size=section.data_size//2 if phantom_bytes else section.data_size,
-                address=section['sh_addr'])
+                address=section['sh_addr'],
+                object_id=self.object_id)
+
+    def _read_link_section(
+        self,
+        section: Section,
+    ) -> DebugSectionDescriptor:
+        """ Read the bytes of a link section (.gnu_debuglink/.debug_sup/
+            .gnu_debugaltlink).
+
+        Unlike DWARF sections proper, these keep their on-disk bytes
+        verbatim: a trusted session re-parses exactly these bytes to learn
+        which object a link designates before it verifies that object.
+        """
+        return DebugSectionDescriptor(
+                stream=BytesIO(section.data()),
+                name=section.name,
+                global_offset=section['sh_offset'],
+                size=section.data_size,
+                address=section['sh_addr'],
+                object_id=self.object_id)
 
     @staticmethod
     def _decompress_dwarf_section(section: DebugSectionDescriptor) -> DebugSectionDescriptor:

@@ -43,6 +43,9 @@ if TYPE_CHECKING:
 # global_offset: the global offset of the section in its container file
 # size: the size of the section's data, in bytes
 # address: the virtual address for the section's data
+# object_id: the caller-assigned identity of the object this section was read
+#   from, or None when the container was opened by name. It is purely
+#   informational and lets any parsed value be attributed to its source.
 #
 # 'name' and 'global_offset' are for descriptional purposes only and
 # aren't strictly required for the DWARF parsing to work. 'address' is required
@@ -54,6 +57,7 @@ class DebugSectionDescriptor(NamedTuple):
     global_offset: int | None
     size: int
     address: int
+    object_id: str | None = None
 
 
 # Some configuration parameters for the DWARF reader. This exists to allow
@@ -100,6 +104,7 @@ class DWARFInfo:
         debug_sup_sec: DebugSectionDescriptor | None,
         gnu_debugaltlink_sec: DebugSectionDescriptor | None,
         debug_types_sec: DebugSectionDescriptor | None,
+        object_id: str | None = None,
     ) -> None:
         """ config:
                 A DwarfConfig object
@@ -129,6 +134,23 @@ class DWARFInfo:
         self.debug_sup_sec = debug_sup_sec
         self.gnu_debugaltlink_sec = gnu_debugaltlink_sec
         self.debug_types_sec = debug_types_sec
+
+        # Identity of the object these sections were read from. When the
+        # caller does not pass one explicitly, inherit whatever the section
+        # descriptors carry (ELFFile stamps its own object_id on them).
+        if object_id is None:
+            object_id = next(
+                (desc.object_id for desc in (
+                    debug_info_sec, debug_aranges_sec, debug_abbrev_sec,
+                    debug_frame_sec, eh_frame_sec, debug_str_sec,
+                    debug_loc_sec, debug_ranges_sec, debug_line_sec,
+                    debug_addr_sec, debug_str_offsets_sec, debug_line_str_sec,
+                    debug_pubtypes_sec, debug_pubnames_sec,
+                    debug_loclists_sec, debug_rnglists_sec, debug_sup_sec,
+                    gnu_debugaltlink_sec, debug_types_sec)
+                 if desc is not None and desc.object_id is not None),
+                None)
+        self.object_id = object_id
 
         # Sets the supplementary_dwarfinfo to None. Client code can set this
         # to something else, typically a DWARFInfo file read from an ELFFile
@@ -326,6 +348,17 @@ class DWARFInfo:
         """
         assert self.debug_str_sec is not None
         return parse_cstring_from_stream(self.debug_str_sec.stream, offset)
+
+    def get_string_with_provenance(self, offset: int) -> tuple[bytes | None, str | None, int]:
+        """ Obtain a string from .debug_str together with its source.
+
+            Returns (string, object_id, section_offset). The offset is the
+            same section-relative offset that was asked for, so a consumer
+            can record exactly which bytes of which object a name came from.
+            For a supplementary name, call the supplementary object's
+            DWARFInfo instead: this object's .debug_str does not hold it.
+        """
+        return self.get_string_from_table(offset), self.object_id, offset
 
     def get_string_from_linetable(self, offset: int) -> bytes | None:
         """ Obtain a string from the string table section, given an offset

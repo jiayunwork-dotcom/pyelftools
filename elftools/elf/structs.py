@@ -165,6 +165,7 @@ class ELFStructs:
         self._create_elf_hash()
         self._create_gnu_hash()
         self._create_gnu_debuglink()
+        self._create_gnu_debugaltlink()
 
     #-------------------------------- PRIVATE --------------------------------#
 

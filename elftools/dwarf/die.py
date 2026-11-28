@@ -49,6 +49,18 @@ if TYPE_CHECKING:
 #   If the form of the attribute is DW_FORM_indirect, the form will contain
 #   the resolved form, and this will contain the length of the indirection chain.
 #   0 means no indirection.
+#
+# source_object_id / source_offset:
+#   Where the attribute value actually came from. For an ordinary scalar
+#   value this is the object and the DIE's own offset. For a string
+#   (DW_FORM_strp/line_strp) it is the object and the offset into that
+#   object's string table. For a supplementary name (DW_FORM_strp_sup/
+#   DW_FORM_GNU_strp_alt) it is the supplementary object and the offset into
+#   that object's .debug_str, so a resolved supplementary name is never
+#   attributed to the referencing object. For a reference it is the target
+#   object and the target section offset (None for a signature reference).
+#   Both are None when the value has no recorded source (e.g. attributes
+#   constructed by hand or parsed outside a container that carries ids).
 class AttributeValue(NamedTuple):
     name: str
     form: str
@@ -56,6 +68,8 @@ class AttributeValue(NamedTuple):
     raw_value: Any
     offset: int
     indirection_length: int
+    source_object_id: str | None = None
+    source_offset: int | None = None
 
 
 class DIE:
@@ -99,6 +113,19 @@ class DIE:
         self.dwarfinfo = self.cu.dwarfinfo # get DWARFInfo context
         self.stream = stream
         self.offset = offset
+        # Which object this DIE was read from, and in which section. The
+        # offset above is relative to stream (the unit-relative addressing
+        # works off cu offsets); this provenance lets two objects with
+        # identical CU/DIE offsets stay distinguishable.
+        self.object_id: str | None = getattr(self.dwarfinfo, 'object_id', None)
+        self.section_name: str = (
+            '.debug_types' if self.cu.__class__.__name__ == 'TypeUnit'
+            else '.debug_info')
+        # The object and section offset a reference attribute resolves to,
+        # keyed by the attribute's absolute stream offset. Filled while
+        # parsing, so the resolution is recorded once per reference, not per
+        # lookup.
+        self._target_object_ids: dict[int, tuple[str | None, int | None]] = {}
 
         self.attributes: dict[str, Any] = {}
         self.tag: str | int | None = None
@@ -140,6 +167,41 @@ class DIE:
             raise NotImplementedError(f'{attr.form} to dwo')
         else:
             raise DWARFError(f'{attr} is not a reference class form attribute')
+
+    def reference_target(self, name: str) -> tuple[str | None, int | None] | None:
+        """ Return the (object_id, section_offset) a reference attribute
+            resolves to, or None for attributes that are not references.
+
+            The section offset is in the target object's section ('.debug_info'
+            or '.debug_types'). For references that stay inside the same file
+            it is this object's id; for a supplementary reference it is the
+            supplementary object's id. For a type-unit signature reference the
+            offset is None: the target is located by signature, not by offset.
+            A trusted session records this while parsing, so a lookup does not
+            need to re-resolve the reference.
+        """
+        attr = self.attributes.get(name)
+        if attr is None:
+            return None
+        if self._is_reference_form(attr.form):
+            return self._target_object_ids.get(attr.offset)
+        if attr.form in ('DW_FORM_strp', 'DW_FORM_line_strp',
+                         'DW_FORM_strp_sup', 'DW_FORM_GNU_strp_alt'):
+            if attr.source_object_id is not None and attr.source_offset is not None:
+                return attr.source_object_id, attr.source_offset
+        return None
+
+    def attribute_source(self, name: str) -> tuple[str | None, int | None]:
+        """ Return the (object_id, section_offset) that actually supplied the
+            named attribute's value.
+
+            For a supplementary name this is the supplementary object and its
+            .debug_str offset even though the DIE (and the attribute record)
+            belongs to the referencing object. For ordinary attributes the
+            offset is the location of the attribute inside this DIE.
+        """
+        attr = self.attributes[name]
+        return attr.source_object_id, attr.source_offset
 
     def get_parent(self) -> DIE | None:
         """ Return the parent DIE of this DIE, or None if the DIE has no
@@ -278,17 +340,72 @@ class DIE:
                     assert dw_form is not None
                     raw_value = dw_form.parse_stream(stream)
                     value = self._translate_attr_value(form, raw_value)
+                source_object_id, source_offset = self._value_source(form, raw_value)
                 self.attributes[name] = AttributeValue(
                     name=name,
                     form=form,
                     value=value,
                     raw_value=raw_value,
                     offset=attr_offset,
-                    indirection_length = indirection_length)
+                    indirection_length = indirection_length,
+                    source_object_id=source_object_id,
+                    source_offset=source_offset)
+                if source_object_id is not None and self._is_reference_form(form):
+                    self._target_object_ids[attr_offset] = (source_object_id, source_offset)
 
             self.size = stream.tell() - self.offset
         except ConstructError as e:
             raise ELFParseError(str(e))
+
+    @staticmethod
+    def _is_reference_form(form: str) -> bool:
+        return form in (
+            'DW_FORM_ref1', 'DW_FORM_ref2', 'DW_FORM_ref4', 'DW_FORM_ref8',
+            'DW_FORM_ref', 'DW_FORM_ref_udata', 'DW_FORM_ref_addr',
+            'DW_FORM_ref_sig8', 'DW_FORM_ref_sup4', 'DW_FORM_ref_sup8',
+            'DW_FORM_GNU_ref_alt')
+
+    def _value_source(self, form: str, raw_value: Any) -> tuple[str | None, int | None]:
+        """Where did the value of this attribute come from?
+
+        For a reference the source is the *target*: this object and the
+        section offset a unit-relative/section-relative reference designates,
+        or the supplementary object and its offset. For a supplementary
+        string the bytes live in the supplementary object at the .debug_str
+        offset. Every other value is part of this DIE, so this object's
+        identity with the DIE's own offset is recorded.
+
+        The result is always based on the same parse that produced the value,
+        which is what keeps an object's provenance from drifting when a
+        stream behind it is later closed or rewritten.
+        """
+        object_id = getattr(self.dwarfinfo, 'object_id', None)
+        if form in ('DW_FORM_strp', 'DW_FORM_line_strp'):
+            # Same object, but the bytes live in .debug_str/.debug_line_str at
+            # the raw offset rather than at the attribute in .debug_info.
+            return object_id, raw_value
+        if form in ('DW_FORM_strp_sup', 'DW_FORM_GNU_strp_alt'):
+            # A supplementary name was read from another object's string
+            # table. Record that object, never the referrer.
+            sup = getattr(self.dwarfinfo, 'supplementary_dwarfinfo', None)
+            if sup is not None and isinstance(
+                    getattr(sup, 'object_id', None), str):
+                return sup.object_id, raw_value
+            return None, raw_value
+        if form in ('DW_FORM_ref1', 'DW_FORM_ref2', 'DW_FORM_ref4',
+                    'DW_FORM_ref8', 'DW_FORM_ref', 'DW_FORM_ref_udata'):
+            return object_id, self.cu.cu_offset + raw_value
+        if form == 'DW_FORM_ref_addr':
+            return object_id, raw_value
+        if form == 'DW_FORM_ref_sig8':
+            # The target is a type unit found by signature, not by offset.
+            return object_id, None
+        if form in ('DW_FORM_ref_sup4', 'DW_FORM_ref_sup8',
+                    'DW_FORM_GNU_ref_alt'):
+            sup = getattr(self.dwarfinfo, 'supplementary_dwarfinfo', None)
+            sup_id = getattr(sup, 'object_id', None) if sup is not None else None
+            return sup_id, raw_value
+        return object_id, self.offset
 
     def _resolve_indirect(self) -> tuple[str, int, int]:
         # Supports arbitrary indirection nesting (the standard doesn't prohibit that).
@@ -369,4 +486,6 @@ class DIE:
                     value=self._translate_attr_value(attr.form, attr.raw_value),
                     raw_value=attr.raw_value,
                     offset=attr.offset,
-                    indirection_length=attr.indirection_length)
+                    indirection_length=attr.indirection_length,
+                    source_object_id=attr.source_object_id,
+                    source_offset=attr.source_offset)

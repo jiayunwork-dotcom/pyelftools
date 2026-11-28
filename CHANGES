@@ -1,6 +1,16 @@
 Changelog
 =========
 
++ Unreleased
+
+  - Optional trusted DWARF sessions (elftools/elf/trusted_session.py): follow
+    .gnu_debuglink and .gnu_debugaltlink/.debug_sup chains by object identity,
+    verifying each object's SHA-256 against a caller manifest and each
+    .gnu_debuglink CRC32 against the link. Unmapped links are rejected rather
+    than opened by name; cycles report their full chain.
+  - DIE/DWARFInfo provenance: object ids and source section offsets for
+    values and references, including supplementary names.
+
 + Starting with version 0.31, please use the GitHub UI
   at https://github.com/eliben/pyelftools/tags
   to compare tags in order to find out what changed.

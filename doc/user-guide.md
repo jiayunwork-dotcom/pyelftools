@@ -193,3 +193,60 @@ interpreted in a special manner. **pyelftools** attempts to provide a
 convenient Pythonic API for this information whenever possible. There\'s
 no way around it - to even understand the API one must have some grasp
 of the [DWARF standard](https://dwarfstd.org/).
+
+### Trusted DWARF sessions
+
+By default `ELFFile.get_dwarf_info()` follows `.gnu_debuglink` and
+`.gnu_debugaltlink`/`.debug_sup` by opening the file name recorded in the
+section. That is fine for local tools, but when the binary is untrusted the
+name is attacker-controlled data: it can point at any readable file, and the
+file it names may not be the one the link was written for.
+
+`TrustedDWARFSession` (in `elftools/elf/trusted_session.py`) resolves debug
+links by *object identity* instead of by name. The caller supplies:
+
+* a **manifest** mapping object id to its SHA-256;
+* a **target map** keyed by `(referrer id, link name)` to the id of the object
+  that link designates;
+* a **fetch** callback returning a stream for an object id.
+
+``` python
+from elftools.elf.trusted_session import TrustedDWARFSession
+
+with TrustedDWARFSession(manifest, targets, fetch) as session:
+    elf = session.open_root(root_stream)   # hashed against the manifest
+    dwarfinfo = elf.get_dwarf_info()       # or session.get_dwarf_info()
+    for cu in dwarfinfo.iter_CUs():
+        for die in cu.iter_DIEs():
+            print(die.object_id, die.offset)
+```
+
+The session never opens a file by name: a link with no target-map entry is
+rejected. Every object whose bytes are consumed is compared with the
+manifest, and a mismatch raises `TrustedDWARFError` (an `ELFError`) naming the
+object and the reference chain, before any of its DWARF data is returned. The
+CRC32 in `.gnu_debuglink` is still checked on top of the manifest digest.
+
+Chains are followed to any depth; two referrers may use the same link name to
+reach different targets, a diamond converges on one shared object, and a cycle
+is reported with the full chain rather than exhausting the recursion limit.
+Verified bytes are captured per object, so closing or rewriting the caller's
+original streams does not affect later parses, and a fresh session re-fetches
+and re-verifies everything.
+
+Provenance is available on every parsed value:
+
+* `ELFFile.object_id` and `DWARFInfo.object_id` identify the source object;
+* `DIE.object_id` and `DIE.section_name` identify a DIE's source;
+* `DIE.attribute_source(name)` returns `(object_id, section_offset)` of the
+  bytes that supplied an attribute value — for a supplementary name this is
+  the supplementary object, never the referrer;
+* `DIE.reference_target(name)` returns `(object_id, section_offset)` a
+  reference attribute resolves to;
+* `DWARFInfo.get_string_with_provenance(offset)` returns the string together
+  with its object and `.debug_str` offset.
+
+The session is one analysis run's worth of state: there is no module-level
+cache, and `close()` (or leaving the `with` block) releases the verified
+bytes. `scripts/demo_trusted_dwarf_session.py` demonstrates the scenarios on
+the test fixtures.
